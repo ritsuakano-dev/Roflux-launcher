@@ -171,6 +171,12 @@ fn start_session(
             toast(weak, format!("Multi-instance: closed {closed}, failed {failed}, running clients {}", running.len()));
         }
     }
+    let low = store.lock().unwrap().low_resource;
+    if low {
+        if let Err(e) = roblox::apply_low_resource(true) {
+            toast(weak, format!("Low resource mode: {e}"));
+        }
+    }
     let before = roblox::roblox_pids();
     let pid = match roblox::launch(&cookie, place, job.as_deref()) {
         Ok(p) => p,
@@ -180,6 +186,16 @@ fn start_session(
             None => return Err(e),
         },
     };
+    if low {
+        // Trim again once the game has loaded, since textures/meshes inflate RAM after joining.
+        roblox::throttle(pid);
+        std::thread::spawn(move || {
+            for _ in 0..6 {
+                std::thread::sleep(Duration::from_secs(20));
+                roblox::throttle(pid);
+            }
+        });
+    }
     store.lock().unwrap().sessions.insert(
         uid,
         store::Session { pid, place, job, launched: std::time::Instant::now(), misses: 0, before },
@@ -319,6 +335,7 @@ fn main() -> Result<(), slint::PlatformError> {
         let s = store.lock().unwrap();
         ui.set_place_id(s.place_id.clone().into());
         ui.set_multi_instance(s.multi_instance);
+        ui.set_low_resource(s.low_resource);
         ui.set_job_id(s.job_id.clone().into());
         ui.set_auto_rejoin(s.auto_rejoin);
         if s.multi_instance {
@@ -493,6 +510,7 @@ fn main() -> Result<(), slint::PlatformError> {
         move || {
             let Some(ui) = weak.upgrade() else { return };
             let multi = ui.get_multi_instance();
+            let low = ui.get_low_resource();
             {
                 let mut s = store.lock().unwrap();
                 s.auto_rejoin = ui.get_auto_rejoin();
@@ -502,6 +520,14 @@ fn main() -> Result<(), slint::PlatformError> {
                 s.max_retries = ui.get_max_retries().max(1) as u32;
                 let changed_multi = s.multi_instance != multi;
                 s.multi_instance = multi;
+                if s.low_resource != low {
+                    s.low_resource = low;
+                    let weak = weak.clone();
+                    std::thread::spawn(move || match roblox::apply_low_resource(low) {
+                        Ok(()) => toast(&weak, if low { "Low resource mode on (applies to next launch)" } else { "Low resource mode off" }),
+                        Err(e) => toast(&weak, e),
+                    });
+                }
                 s.save();
                 if changed_multi {
                     roblox::set_multi_instance(multi);

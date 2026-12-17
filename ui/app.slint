@@ -330,6 +330,7 @@ component SettingRow inherits Rectangle {
 component SettingsPage inherits Rectangle {
     in-out property <bool> auto-rejoin;
     in-out property <bool> multi-instance;
+    in-out property <bool> low-resource;
     in-out property <bool> check-on-start;
     in-out property <int> check-interval;
     in-out property <int> rejoin-delay;
@@ -369,6 +370,11 @@ component SettingsPage inherits Rectangle {
                 title: "Multi-instance";
                 subtitle: "Run several Roblox clients at once. Start Roflux before Roblox.";
                 Toggle { checked <=> root.multi-instance; toggled(v) => { root.changed(); } }
+            }
+            SettingRow {
+                title: "Low resource mode";
+                subtitle: "Caps Roblox at 20 FPS, lowest graphics, low CPU priority and trimmed RAM. Applies on next launch.";
+                Toggle { checked <=> root.low-resource; toggled(v) => { root.changed(); } }
             }
             SettingRow {
                 title: "Check sessions on startup";
@@ -446,6 +452,7 @@ export component AppWindow inherits Window {
     in-out property <string> place-id;
     in-out property <string> search;
     in-out property <bool> multi-instance;
+    in-out property <bool> low-resource;
     in property <string> toast;
     in property <bool> toast-visible;
     in property <bool> adding;
@@ -672,6 +679,7 @@ export component AppWindow inherits Window {
         if root.page == 1: SettingsPage {
             auto-rejoin <=> root.auto-rejoin;
             multi-instance <=> root.multi-instance;
+            low-resource <=> root.low-resource;
             check-on-start <=> root.check-on-start;
             check-interval <=> root.check-interval;
             rejoin-delay <=> root.rejoin-delay;

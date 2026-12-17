@@ -51,6 +51,9 @@ pub struct Store {
     pub rejoin_delay: u64,
     #[serde(default = "d5")]
     pub max_retries: u32,
+    /// Cap FPS at 20, lowest graphics, low process priority and trimmed RAM.
+    #[serde(default)]
+    pub low_resource: bool,
     #[serde(skip)]
     pub sessions: HashMap<u64, Session>,
     pub accounts: Vec<Account>,

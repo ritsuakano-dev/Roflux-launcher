@@ -201,6 +201,69 @@ pub fn launch(cookie: &str, place_id: u64, job_id: Option<&str>) -> Result<u32, 
     Err("Roblox did not start in time (is it installed?)".into())
 }
 
+// ---- Low resource mode ----
+
+/// FFlags applied by low resource mode: 20 FPS cap and the lowest graphics settings.
+fn low_flags() -> Vec<(&'static str, serde_json::Value)> {
+    use serde_json::json;
+    vec![
+        ("DFIntTaskSchedulerTargetFps", json!(20)),
+        ("FIntRomarkStartWithGraphicQualityLevel", json!(1)),
+        ("DFIntDebugFRMQualityLevelOverride", json!(1)),
+        ("FIntDebugForceMSAASamples", json!(0)),
+        ("FFlagDisablePostFx", json!(true)),
+        ("FIntRenderShadowIntensity", json!(0)),
+        ("FIntFRMMinGrassDistance", json!(0)),
+        ("FIntFRMMaxGrassDistance", json!(0)),
+        ("DFIntCSGLevelOfDetailSwitchingDistance", json!(0)),
+    ]
+}
+
+/// Writes (or removes) the low-resource FFlags in the installed client's ClientAppSettings.json.
+/// Other flags already in the file are kept. Bootstrappers that manage their own flags
+/// (Bloxstrap/Fishstrap) may overwrite this file.
+pub fn apply_low_resource(on: bool) -> Result<(), String> {
+    let dir = roblox_install_dir().filter(|p| p.is_dir()).ok_or("Roblox install folder not found")?;
+    let folder = dir.join("ClientSettings");
+    let file = folder.join("ClientAppSettings.json");
+    let mut map: serde_json::Map<String, serde_json::Value> = std::fs::read_to_string(&file)
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default();
+    for (k, v) in low_flags() {
+        if on {
+            map.insert(k.to_string(), v);
+        } else {
+            map.remove(k);
+        }
+    }
+    if !on && map.is_empty() {
+        let _ = std::fs::remove_file(&file);
+        return Ok(());
+    }
+    std::fs::create_dir_all(&folder).map_err(|e| e.to_string())?;
+    let text = serde_json::to_string_pretty(&map).map_err(|e| e.to_string())?;
+    std::fs::write(&file, text).map_err(|e| format!("Could not write client settings: {e}"))
+}
+
+/// Lowers a client's CPU priority and trims its working set (RAM).
+pub fn throttle(pid: u32) {
+    use windows::Win32::System::ProcessStatus::EmptyWorkingSet;
+    use windows::Win32::System::Threading::{
+        BELOW_NORMAL_PRIORITY_CLASS, OpenProcess, PROCESS_QUERY_INFORMATION, PROCESS_SET_INFORMATION,
+        PROCESS_SET_QUOTA, SetPriorityClass,
+    };
+    use windows::Win32::Foundation::CloseHandle;
+    unsafe {
+        let Ok(h) = OpenProcess(PROCESS_SET_INFORMATION | PROCESS_SET_QUOTA | PROCESS_QUERY_INFORMATION, false, pid) else {
+            return;
+        };
+        let _ = SetPriorityClass(h, BELOW_NORMAL_PRIORITY_CLASS);
+        let _ = EmptyWorkingSet(h);
+        let _ = CloseHandle(h);
+    }
+}
+
 // ---- Roblox installation ----
 
 /// The program registered to open `roblox-player:` links (Roblox itself, Fishstrap, Bloxstrap...).
