@@ -186,14 +186,19 @@ pub fn launch(cookie: &str, place_id: u64, job_id: Option<&str>) -> Result<u32, 
         .spawn()
         .map_err(|e| format!("Could not start Roblox: {e}"))?;
 
-    // Wait for the new client process so we can supervise it.
-    for _ in 0..90 {
+    // Wait for the new client process so we can supervise it. Some launchers start a
+    // short-lived helper first, so confirm the process is still alive a few seconds later.
+    for _ in 0..240 {
         std::thread::sleep(std::time::Duration::from_millis(500));
-        if let Some(pid) = roblox_pids().difference(&before).next() {
-            return Ok(*pid);
+        if roblox_pids().difference(&before).next().is_some() {
+            std::thread::sleep(std::time::Duration::from_secs(4));
+            let now = roblox_pids();
+            if let Some(pid) = now.difference(&before).max() {
+                return Ok(*pid);
+            }
         }
     }
-    Err("Roblox did not start (is it installed?)".into())
+    Err("Roblox did not start in time (is it installed?)".into())
 }
 
 // ---- Roblox installation ----
@@ -293,29 +298,183 @@ pub fn install_roblox() -> Result<(), String> {
     Err("Installer finished but Roblox was not found".into())
 }
 
-// ---- Multi-instance: hold Roblox's singleton mutex so extra clients may start ----
+// ---- Multi-instance ----
+//
+// Roblox refuses to start a second client because of two named kernel objects:
+// `ROBLOX_singletonMutex` and `ROBLOX_singletonEvent`. We (1) hold the mutex ourselves so a
+// client started after Roflux is allowed, and (2) close those handles inside every Roblox
+// client that is already running, so new clients can start next to them.
 
-struct SendHandle(#[allow(dead_code)] windows::Win32::Foundation::HANDLE);
-unsafe impl Send for SendHandle {}
-static MUTEX: Mutex<Option<(SendHandle, SendHandle)>> = Mutex::new(None);
+mod nt {
+    #[link(name = "ntdll", kind = "raw-dylib")]
+    unsafe extern "system" {
+        pub fn NtQuerySystemInformation(class: u32, info: *mut u8, len: u32, ret: *mut u32) -> i32;
+        pub fn NtQueryObject(
+            handle: isize,
+            class: u32,
+            info: *mut u8,
+            len: u32,
+            ret: *mut u32,
+        ) -> i32;
+    }
+}
 
-pub fn set_multi_instance(on: bool) {
-    use windows::Win32::Foundation::CloseHandle;
-    use windows::Win32::System::Threading::{CreateEventW, CreateMutexW};
-    use windows::core::w;
-    let mut g = MUTEX.lock().unwrap();
-    if on && g.is_none() {
-        let m = unsafe { CreateMutexW(None, true, w!("ROBLOX_singletonMutex")) };
-        let e = unsafe { CreateEventW(None, false, false, w!("ROBLOX_singletonEvent")) };
-        if let (Ok(m), Ok(e)) = (m, e) {
-            *g = Some((SendHandle(m), SendHandle(e)));
+#[repr(C)]
+struct HandleEntry {
+    object: usize,
+    pid: usize,
+    handle: usize,
+    access: u32,
+    backtrace: u16,
+    type_index: u16,
+    attributes: u32,
+    reserved: u32,
+}
+
+fn object_string(h: isize, class: u32) -> Option<String> {
+    // UNICODE_STRING { u16 len; u16 max; ptr } followed by the characters.
+    let mut buf = vec![0u8; 1024];
+    let mut ret = 0u32;
+    let st = unsafe { nt::NtQueryObject(h, class, buf.as_mut_ptr(), buf.len() as u32, &mut ret) };
+    if st != 0 {
+        return None;
+    }
+    let len = u16::from_le_bytes([buf[0], buf[1]]) as usize;
+    let ptr = usize::from_le_bytes(buf[8..16].try_into().ok()?) as *const u16;
+    if ptr.is_null() || len == 0 {
+        return Some(String::new());
+    }
+    let slice = unsafe { std::slice::from_raw_parts(ptr, len / 2) };
+    Some(String::from_utf16_lossy(slice))
+}
+
+/// Finds named Mutant/Event handles whose name ends with one of `names` inside `pids`.
+/// If `close` is true they are closed in the owning process. Returns a log of what was found.
+pub fn singleton_handles(pids: &std::collections::HashSet<u32>, names: &[&str], close: bool) -> Vec<String> {
+    use std::collections::HashMap;
+    use windows::Win32::Foundation::{CloseHandle, DUPLICATE_CLOSE_SOURCE, DUPLICATE_SAME_ACCESS, DuplicateHandle, HANDLE};
+    use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcess, PROCESS_DUP_HANDLE};
+
+    let mut log = Vec::new();
+    if pids.is_empty() {
+        return log;
+    }
+    // Snapshot of every handle in the system (grow the buffer until it fits).
+    let mut size = 4usize << 20;
+    let mut buf;
+    loop {
+        buf = vec![0u8; size];
+        let mut ret = 0u32;
+        let st = unsafe { nt::NtQuerySystemInformation(64, buf.as_mut_ptr(), size as u32, &mut ret) };
+        if st == 0 {
+            break;
         }
-    } else if !on {
-        if let Some(h) = g.take() {
-            unsafe {
-                let _ = CloseHandle((h.0).0);
-                let _ = CloseHandle((h.1).0);
+        if st as u32 == 0xC000_0004 && size < (1usize << 30) {
+            size *= 2;
+            continue;
+        }
+        log.push(format!("NtQuerySystemInformation failed: {st:#x}"));
+        return log;
+    }
+    let count = usize::from_le_bytes(buf[0..8].try_into().unwrap());
+    let base = 16usize;
+    let me = unsafe { GetCurrentProcess() };
+    let mut procs: HashMap<u32, Option<HANDLE>> = HashMap::new();
+    let mut type_cache: HashMap<u16, bool> = HashMap::new();
+
+    for i in 0..count {
+        let off = base + i * std::mem::size_of::<HandleEntry>();
+        if off + std::mem::size_of::<HandleEntry>() > buf.len() {
+            break;
+        }
+        let e = unsafe { &*(buf.as_ptr().add(off) as *const HandleEntry) };
+        let pid = e.pid as u32;
+        if !pids.contains(&pid) {
+            continue;
+        }
+        let proc = *procs.entry(pid).or_insert_with(|| unsafe { OpenProcess(PROCESS_DUP_HANDLE, false, pid).ok() });
+        let Some(proc) = proc else {
+            continue;
+        };
+        let mut dup = HANDLE::default();
+        let ok = unsafe { DuplicateHandle(proc, HANDLE(e.handle as *mut _), me, &mut dup, 0, false, DUPLICATE_SAME_ACCESS) };
+        if ok.is_err() {
+            continue;
+        }
+        let dh = dup.0 as isize;
+        // Only ask for names of Mutant/Event objects (naming other types, e.g. pipes, can hang).
+        let wanted = *type_cache.entry(e.type_index).or_insert_with(|| {
+            matches!(object_string(dh, 2).as_deref(), Some("Mutant") | Some("Event"))
+        });
+        let name = if wanted { object_string(dh, 1) } else { None };
+        unsafe { let _ = CloseHandle(dup); }
+        let Some(name) = name else { continue };
+        if names.iter().any(|n| name.ends_with(n)) {
+            if close {
+                let r = unsafe {
+                    DuplicateHandle(proc, HANDLE(e.handle as *mut _), HANDLE::default(), std::ptr::null_mut(), 0, false, DUPLICATE_CLOSE_SOURCE)
+                };
+                log.push(format!("pid {pid}: {name} -> close {}", if r.is_ok() { "ok" } else { "FAILED" }));
+            } else {
+                log.push(format!("pid {pid}: {name}"));
             }
         }
     }
+    for (_, p) in procs {
+        if let Some(h) = p {
+            unsafe { let _ = CloseHandle(h); }
+        }
+    }
+    log
+}
+
+const SINGLETONS: [&str; 2] = ["ROBLOX_singletonMutex", "ROBLOX_singletonEvent"];
+
+/// Frees the singleton objects in every running Roblox client so another can start.
+pub fn release_singletons() -> Vec<String> {
+    singleton_handles(&roblox_pids(), &SINGLETONS, true)
+}
+
+struct SendHandle(#[allow(dead_code)] windows::Win32::Foundation::HANDLE);
+unsafe impl Send for SendHandle {}
+static MUTEX: Mutex<Option<SendHandle>> = Mutex::new(None);
+
+pub fn set_multi_instance(on: bool) {
+    use windows::Win32::Foundation::CloseHandle;
+    use windows::Win32::System::Threading::CreateMutexW;
+    use windows::core::w;
+    let mut g = MUTEX.lock().unwrap();
+    if on && g.is_none() {
+        if let Ok(h) = unsafe { CreateMutexW(None, true, w!("ROBLOX_singletonMutex")) } {
+            *g = Some(SendHandle(h));
+        }
+    } else if !on {
+        if let Some(h) = g.take() {
+            unsafe { let _ = CloseHandle(h.0); }
+        }
+    }
+}
+
+/// Debug helper: lists singleton handles in Roblox clients and in this process.
+pub fn debug_dump() -> String {
+    let mut pids = roblox_pids();
+    pids.insert(std::process::id());
+    let mut out = format!("pids: {pids:?}\n");
+    for l in singleton_handles(&pids, &SINGLETONS, false) {
+        out += &l;
+        out += "\n";
+    }
+    if std::env::args().any(|a| a == "--close") {
+        out += "-- closing --\n";
+        for l in singleton_handles(&pids, &SINGLETONS, true) {
+            out += &l;
+            out += "\n";
+        }
+        out += "-- after --\n";
+        for l in singleton_handles(&pids, &SINGLETONS, false) {
+            out += &l;
+            out += "\n";
+        }
+    }
+    out
 }

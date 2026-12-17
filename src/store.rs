@@ -33,6 +33,8 @@ pub struct Session {
     pub job: Option<String>,
     pub launched: std::time::Instant,
     pub misses: u32,
+    /// Roblox PIDs that existed before this client was launched (never adopt those).
+    pub before: std::collections::HashSet<u32>,
 }
 
 #[derive(Serialize, Deserialize, Default)]

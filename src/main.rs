@@ -157,13 +157,52 @@ fn start_session(
         let s = store.lock().unwrap();
         s.accounts.iter().find(|a| a.id == uid).map(|a| a.cookie()).ok_or("Account not found")?
     };
-    let pid = roblox::launch(&cookie, place, job.as_deref())?;
+    if store.lock().unwrap().multi_instance {
+        let running = roblox::roblox_pids();
+        let log = roblox::release_singletons();
+        let report = format!(
+            "running Roblox pids: {running:?}\n{}\n",
+            if log.is_empty() { "no singleton handles found in running clients".to_string() } else { log.join("\n") }
+        );
+        let _ = std::fs::write(store::dir().join("multi.log"), &report);
+        if !running.is_empty() {
+            let closed = log.iter().filter(|l| l.ends_with("close ok")).count();
+            let failed = log.iter().filter(|l| l.ends_with("FAILED")).count();
+            toast(weak, format!("Multi-instance: closed {closed}, failed {failed}, running clients {}", running.len()));
+        }
+    }
+    let before = roblox::roblox_pids();
+    let pid = match roblox::launch(&cookie, place, job.as_deref()) {
+        Ok(p) => p,
+        // Roblox may have started anyway (slow start): adopt it instead of launching again.
+        Err(e) => match roblox::roblox_pids().difference(&before).max() {
+            Some(p) => *p,
+            None => return Err(e),
+        },
+    };
     store.lock().unwrap().sessions.insert(
         uid,
-        store::Session { pid, place, job, launched: std::time::Instant::now(), misses: 0 },
+        store::Session { pid, place, job, launched: std::time::Instant::now(), misses: 0, before },
     );
     push_rows(weak, rows(&store.lock().unwrap()));
     Ok(())
+}
+
+/// If a new Roblox client appeared that belongs to no session, attach it to `uid` instead of launching another.
+fn adopt(store: &Shared, uid: u64, pids: &std::collections::HashSet<u32>) -> bool {
+    let mut s = store.lock().unwrap();
+    let others: std::collections::HashSet<u32> =
+        s.sessions.iter().filter(|(k, _)| **k != uid).map(|(_, v)| v.pid).collect();
+    let Some(ss) = s.sessions.get_mut(&uid) else { return false };
+    let cand = pids.iter().find(|p| !ss.before.contains(p) && !others.contains(p) && **p != ss.pid).copied();
+    match cand {
+        Some(np) => {
+            ss.pid = np;
+            ss.misses = 0;
+            true
+        }
+        None => false,
+    }
 }
 
 /// Watches running clients; rejoins the same place/job when one closes or the user was kicked.
@@ -173,14 +212,14 @@ fn spawn_monitor(store: Shared, weak: slint::Weak<AppWindow>) {
         loop {
             let interval = store.lock().unwrap().check_interval.max(5);
             std::thread::sleep(Duration::from_secs(interval));
-            let snapshot: Vec<(u64, String, u32, u64, Option<String>, bool, String)> = {
+            let snapshot: Vec<(u64, String, u32, u64, Option<String>, Duration, String)> = {
                 let s = store.lock().unwrap();
                 s.sessions
                     .iter()
                     .filter_map(|(uid, ss)| {
                         let a = s.accounts.iter().find(|a| a.id == *uid)?;
                         Some((*uid, a.cookie(), ss.pid, ss.place, ss.job.clone(),
-                              ss.launched.elapsed() > Duration::from_secs(75), a.display.clone()))
+                              ss.launched.elapsed(), a.display.clone()))
                     })
                     .collect()
             };
@@ -190,9 +229,17 @@ fn spawn_monitor(store: Shared, weak: slint::Weak<AppWindow>) {
             let pids = roblox::roblox_pids();
             let auto = store.lock().unwrap().auto_rejoin;
 
-            for (uid, cookie, pid, place, job, past_grace, name) in snapshot {
+            for (uid, cookie, pid, place, job, age, name) in snapshot {
+                let past_grace = age > Duration::from_secs(120);
                 let mut reason: Option<&str> = None;
                 if !pids.contains(&pid) {
+                    // A client we missed (slow start / helper process)? Adopt it, don't launch another.
+                    if adopt(&store, uid, &pids) {
+                        continue;
+                    }
+                    if age < Duration::from_secs(20) {
+                        continue; // too soon to call it closed
+                    }
                     reason = Some("closed");
                 } else if past_grace {
                     match roblox::in_game(&cookie, uid) {
@@ -204,7 +251,7 @@ fn spawn_monitor(store: Shared, weak: slint::Weak<AppWindow>) {
                                 let mut s = store.lock().unwrap();
                                 s.sessions.get_mut(&uid).map(|ss| { ss.misses += 1; ss.misses }).unwrap_or(0)
                             };
-                            if m >= 2 {
+                            if m >= 3 {
                                 reason = Some("kicked");
                                 roblox::kill(pid);
                             }
@@ -230,6 +277,16 @@ fn spawn_monitor(store: Shared, weak: slint::Weak<AppWindow>) {
                 toast(&weak, format!("{name}: {reason} — rejoining…"));
                 let (delay, max_retries) = { let s = store.lock().unwrap(); (s.rejoin_delay.max(1), s.max_retries) };
                 std::thread::sleep(Duration::from_secs(delay));
+                // The user may have pressed Stop (or a client appeared) while we waited.
+                {
+                    let still = store.lock().unwrap().sessions.get(&uid).map(|ss| ss.pid) == Some(pid);
+                    if !still {
+                        continue;
+                    }
+                }
+                if adopt(&store, uid, &roblox::roblox_pids()) {
+                    continue;
+                }
                 match start_session(&store, &weak, uid, place, job) {
                     Ok(()) => { fails.remove(&uid); }
                     Err(e) => {
@@ -249,6 +306,11 @@ fn spawn_monitor(store: Shared, weak: slint::Weak<AppWindow>) {
 }
 
 fn main() -> Result<(), slint::PlatformError> {
+    if std::env::args().any(|a| a == "--handles") {
+        roblox::set_multi_instance(true);
+        let _ = std::fs::write(std::env::temp_dir().join("roflux-handles.txt"), roblox::debug_dump());
+        return Ok(());
+    }
     let store: Shared = Arc::new(Mutex::new(store::Store::load()));
     let ui = AppWindow::new()?;
     let weak = ui.as_weak();
