@@ -1,6 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod dpapi;
+mod rdd;
 mod roblox;
 mod store;
 
@@ -27,6 +28,23 @@ fn decode_avatar(bytes: &[u8]) -> Option<SharedPixelBuffer<Rgba8Pixel>> {
     Some(SharedPixelBuffer::clone_from_slice(img.as_raw(), img.width(), img.height()))
 }
 
+/// Decoded avatars, so refreshing the grid never re-reads/re-decodes PNGs from disk.
+static AVATARS: Mutex<Option<std::collections::HashMap<u64, Option<SharedPixelBuffer<Rgba8Pixel>>>>> = Mutex::new(None);
+
+fn avatar(id: u64) -> Option<SharedPixelBuffer<Rgba8Pixel>> {
+    let mut g = AVATARS.lock().unwrap();
+    g.get_or_insert_with(Default::default)
+        .entry(id)
+        .or_insert_with(|| store::read_avatar(id).and_then(|b| decode_avatar(&b)))
+        .clone()
+}
+
+fn forget_avatar(id: u64) {
+    if let Some(m) = AVATARS.lock().unwrap().as_mut() {
+        m.remove(&id);
+    }
+}
+
 fn rows(store: &store::Store) -> Vec<Row> {
     store
         .accounts
@@ -35,7 +53,7 @@ fn rows(store: &store::Store) -> Vec<Row> {
             id: a.id.to_string(),
             name: a.name.clone(),
             display: a.display.clone(),
-            avatar: store::read_avatar(a.id).and_then(|b| decode_avatar(&b)),
+            avatar: avatar(a.id),
             status: store.status.get(&a.id).copied().unwrap_or(0),
             running: store.sessions.contains_key(&a.id),
         })
@@ -127,9 +145,20 @@ fn refresh_install_state(ui: &slint::Weak<AppWindow>) -> bool {
     let dir = roblox::roblox_install_dir();
     let ok = dir.is_some();
     let path = dir.map(|d| d.display().to_string()).unwrap_or_default();
+    let selected = roblox::SELECTED_VERSION.lock().unwrap().clone();
+    let mut versions = vec![(String::new(), "Latest (automatic)".to_string(), false)];
+    let installed = roblox::installed_versions();
+    // A selection whose folder was removed falls back to automatic.
+    let selected = if installed.iter().any(|v| v.key == selected) { selected } else { String::new() };
+    versions.extend(installed.into_iter().map(|v| (v.key, v.label, v.deletable)));
     let _ = ui.upgrade_in_event_loop(move |ui| {
         ui.set_roblox_installed(ok);
         ui.set_roblox_path(path.into());
+        let items: Vec<VersionItem> = versions
+            .into_iter()
+            .map(|(key, label, deletable)| VersionItem { selected: key == selected, deletable, key: key.into(), label: label.into() })
+            .collect();
+        ui.set_versions(ModelRc::new(VecModel::from(items)));
     });
     ok
 }
@@ -144,6 +173,61 @@ fn run_install(weak: &slint::Weak<AppWindow>) {
         Ok(()) => toast(weak, "Roblox installed — you can launch now"),
         Err(e) => toast(weak, e),
     }
+}
+
+/// Downloads a Roblox build (latest / previous = downgrade / explicit hash), extracts it, applies
+/// settings and selects it for launching.
+fn run_download(store: &Shared, weak: &slint::Weak<AppWindow>, kind: &str, hash: &str) {
+    use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+    static BUSY: AtomicBool = AtomicBool::new(false);
+    if BUSY.swap(true, Relaxed) {
+        return;
+    }
+    let _ = weak.upgrade_in_event_loop(|ui| {
+        ui.set_dl_progress(0.0);
+        ui.set_dl_status("Resolving version…".into());
+        ui.set_dl_busy(true);
+    });
+    let prog = Arc::new(rdd::Progress::default());
+    let done = Arc::new(AtomicBool::new(false));
+    let ticker = {
+        let (prog, done, weak) = (prog.clone(), done.clone(), weak.clone());
+        std::thread::spawn(move || {
+            while !done.load(Relaxed) {
+                let (f, m) = (prog.fraction(), prog.status());
+                let _ = weak.upgrade_in_event_loop(move |ui| {
+                    ui.set_dl_progress(f);
+                    if !m.is_empty() {
+                        ui.set_dl_status(m.into());
+                    }
+                });
+                std::thread::sleep(Duration::from_millis(150));
+            }
+        })
+    };
+    let res = rdd::resolve(kind, hash).and_then(|ver| rdd::download(&ver, &prog).map(|p| (ver, p)));
+    done.store(true, Relaxed);
+    let _ = ticker.join();
+    let _ = weak.upgrade_in_event_loop(|ui| ui.set_dl_busy(false));
+    match res {
+        Ok((ver, path)) => {
+            let key = path.display().to_string();
+            *roblox::SELECTED_VERSION.lock().unwrap() = key.clone();
+            let low = {
+                let mut s = store.lock().unwrap();
+                s.roblox_version = key;
+                s.save();
+                s.low_resource
+            };
+            if low {
+                let _ = roblox::apply_low_resource(true); // writes into the newly selected folder
+            }
+            refresh_install_state(weak);
+            toast(weak, format!("{ver} downloaded, set up and selected"));
+        }
+        Err(e) => toast(weak, e),
+    }
+    BUSY.store(false, Relaxed);
 }
 
 fn start_session(
@@ -327,6 +411,15 @@ fn main() -> Result<(), slint::PlatformError> {
         let _ = std::fs::write(std::env::temp_dir().join("roflux-handles.txt"), roblox::debug_dump());
         return Ok(());
     }
+    // `roflux --download latest|previous|<version-hash>`: headless download + setup (also handy for testing).
+    if let Some(i) = std::env::args().position(|a| a == "--download") {
+        let arg = std::env::args().nth(i + 1).unwrap_or_else(|| "latest".into());
+        let (kind, hash) = match arg.as_str() { "latest" | "previous" => (arg.as_str(), ""), h => ("custom", h) };
+        let prog = rdd::Progress::default();
+        let res = rdd::resolve(kind, hash).and_then(|v| { println!("{v}"); rdd::download(&v, &prog) });
+        println!("{res:?} {:.0}% {}", prog.fraction() * 100.0, prog.status());
+        return Ok(());
+    }
     let store: Shared = Arc::new(Mutex::new(store::Store::load()));
     let ui = AppWindow::new()?;
     let weak = ui.as_weak();
@@ -336,6 +429,9 @@ fn main() -> Result<(), slint::PlatformError> {
         ui.set_place_id(s.place_id.clone().into());
         ui.set_multi_instance(s.multi_instance);
         ui.set_low_resource(s.low_resource);
+        ui.set_custom_roblox_path(s.roblox_path.clone().into());
+        *roblox::CUSTOM_PATH.lock().unwrap() = s.roblox_path.clone();
+        *roblox::SELECTED_VERSION.lock().unwrap() = s.roblox_version.clone();
         ui.set_job_id(s.job_id.clone().into());
         ui.set_auto_rejoin(s.auto_rejoin);
         if s.multi_instance {
@@ -355,6 +451,7 @@ fn main() -> Result<(), slint::PlatformError> {
     {
         let (store, weak) = (store.clone(), weak.clone());
         std::thread::spawn(move || {
+            rdd::clean_stale();
             refresh_install_state(&weak);
             if store.lock().unwrap().check_on_start {
                 check_all(&store, &weak);
@@ -377,6 +474,7 @@ fn main() -> Result<(), slint::PlatformError> {
                     Ok((acc, avatar)) => {
                         if let Some(bytes) = avatar {
                             store::write_avatar(acc.id, &bytes);
+                            forget_avatar(acc.id);
                         }
                         let name = acc.display.clone();
                         {
@@ -483,6 +581,78 @@ fn main() -> Result<(), slint::PlatformError> {
         move || {
             let weak = weak.clone();
             std::thread::spawn(move || run_install(&weak));
+        }
+    });
+
+    // Re-scan for Roblox, optionally with a manually entered path (empty = auto-detect).
+    ui.on_refresh_roblox({
+        let (store, weak) = (store.clone(), weak.clone());
+        move |path| {
+            let (store, weak) = (store.clone(), weak.clone());
+            let path = path.trim().trim_matches('"').to_string();
+            std::thread::spawn(move || {
+                *roblox::CUSTOM_PATH.lock().unwrap() = path.clone();
+                {
+                    let mut s = store.lock().unwrap();
+                    s.roblox_path = path.clone();
+                    s.save();
+                }
+                if refresh_install_state(&weak) {
+                    toast(&weak, "Roblox found");
+                } else if path.is_empty() {
+                    toast(&weak, "Roblox not found");
+                } else {
+                    toast(&weak, "No RobloxPlayerBeta.exe at that path");
+                }
+            });
+        }
+    });
+
+    ui.on_select_version({
+        let (store, weak) = (store.clone(), weak.clone());
+        move |key| {
+            let (store, weak) = (store.clone(), weak.clone());
+            let key = key.to_string();
+            std::thread::spawn(move || {
+                *roblox::SELECTED_VERSION.lock().unwrap() = key.clone();
+                {
+                    let mut s = store.lock().unwrap();
+                    s.roblox_version = key.clone();
+                    s.save();
+                }
+                refresh_install_state(&weak);
+                toast(&weak, if key.is_empty() { "Using the latest Roblox version" } else { "Roblox version selected" });
+            });
+        }
+    });
+
+    ui.on_download_version({
+        let (store, weak) = (store.clone(), weak.clone());
+        move |kind, hash| {
+            let (store, weak, kind, hash) = (store.clone(), weak.clone(), kind.to_string(), hash.to_string());
+            std::thread::spawn(move || run_download(&store, &weak, &kind, &hash));
+        }
+    });
+
+    ui.on_delete_version({
+        let (store, weak) = (store.clone(), weak.clone());
+        move |key| {
+            let (store, weak, key) = (store.clone(), weak.clone(), key.to_string());
+            std::thread::spawn(move || {
+                match rdd::delete(&key) {
+                    Ok(()) => {
+                        if *roblox::SELECTED_VERSION.lock().unwrap() == key {
+                            roblox::SELECTED_VERSION.lock().unwrap().clear();
+                            let mut s = store.lock().unwrap();
+                            s.roblox_version.clear();
+                            s.save();
+                        }
+                        refresh_install_state(&weak);
+                        toast(&weak, "Version deleted");
+                    }
+                    Err(e) => toast(&weak, e),
+                }
+            });
         }
     });
 

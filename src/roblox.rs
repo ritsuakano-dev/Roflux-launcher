@@ -13,12 +13,17 @@ struct AuthUser {
     display_name: String,
 }
 
+/// One shared client (connection pool + TLS sessions are reused instead of rebuilt per call).
 fn client() -> reqwest::blocking::Client {
-    reqwest::blocking::Client::builder()
-        .user_agent(UA)
-        .timeout(std::time::Duration::from_secs(15))
-        .build()
-        .expect("http client")
+    static C: std::sync::OnceLock<reqwest::blocking::Client> = std::sync::OnceLock::new();
+    C.get_or_init(|| {
+        reqwest::blocking::Client::builder()
+            .user_agent(UA)
+            .timeout(std::time::Duration::from_secs(15))
+            .build()
+            .expect("http client")
+    })
+    .clone()
 }
 
 fn clean_cookie(raw: &str) -> String {
@@ -99,25 +104,38 @@ fn encode(s: &str) -> String {
 
 const NO_WINDOW: u32 = 0x0800_0000;
 
+/// PIDs of running Roblox clients (process snapshot; no child process is spawned).
 pub fn roblox_pids() -> std::collections::HashSet<u32> {
-    use std::os::windows::process::CommandExt;
-    let out = std::process::Command::new("tasklist")
-        .args(["/FI", "IMAGENAME eq RobloxPlayerBeta.exe", "/FO", "CSV", "/NH"])
-        .creation_flags(NO_WINDOW)
-        .output();
-    let Ok(out) = out else { return Default::default() };
-    String::from_utf8_lossy(&out.stdout)
-        .lines()
-        .filter_map(|l| l.split(',').nth(1)?.trim().trim_matches('"').parse::<u32>().ok())
-        .collect()
+    use windows::Win32::Foundation::CloseHandle;
+    use windows::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS,
+    };
+    let mut out = std::collections::HashSet::new();
+    unsafe {
+        let Ok(snap) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) else { return out };
+        let mut pe = PROCESSENTRY32W { dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32, ..Default::default() };
+        let mut ok = Process32FirstW(snap, &mut pe).is_ok();
+        while ok {
+            let len = pe.szExeFile.iter().position(|&c| c == 0).unwrap_or(pe.szExeFile.len());
+            if String::from_utf16_lossy(&pe.szExeFile[..len]).eq_ignore_ascii_case("RobloxPlayerBeta.exe") {
+                out.insert(pe.th32ProcessID);
+            }
+            ok = Process32NextW(snap, &mut pe).is_ok();
+        }
+        let _ = CloseHandle(snap);
+    }
+    out
 }
 
 pub fn kill(pid: u32) {
-    use std::os::windows::process::CommandExt;
-    let _ = std::process::Command::new("taskkill")
-        .args(["/PID", &pid.to_string(), "/F"])
-        .creation_flags(NO_WINDOW)
-        .output();
+    use windows::Win32::Foundation::CloseHandle;
+    use windows::Win32::System::Threading::{OpenProcess, PROCESS_TERMINATE, TerminateProcess};
+    unsafe {
+        if let Ok(h) = OpenProcess(PROCESS_TERMINATE, false, pid) {
+            let _ = TerminateProcess(h, 1);
+            let _ = CloseHandle(h);
+        }
+    }
 }
 
 /// Is this user currently in a game? (Presence type 2 = InGame.)
@@ -137,6 +155,11 @@ pub fn in_game(cookie: &str, user_id: u64) -> Result<bool, String> {
     let v: serde_json::Value = r.json().map_err(|e| format!("Bad response: {e}"))?;
     let t = v["userPresences"][0]["userPresenceType"].as_i64().ok_or("No presence data")?;
     Ok(t == 2)
+}
+
+/// Whether this player build understands the `--app` launch flag (newer clients).
+fn uses_app_flag(exe: &std::path::Path) -> bool {
+    std::fs::read(exe).map(|b| b.windows(6).any(|w| w == b"--app\0")).unwrap_or(false)
 }
 
 static LAUNCH_LOCK: Mutex<()> = Mutex::new(());
@@ -181,10 +204,38 @@ pub fn launch(cookie: &str, place_id: u64, job_id: Option<&str>) -> Result<u32, 
         "roblox-player:1+launchmode:play+gameinfo:{ticket}+launchtime:{now}+placelauncherurl:{}+browsertrackerid:{tracker}+robloxLocale:en_us+gameLocale:en_us+channel:+LaunchExp:InApp",
         encode(&launcher)
     );
-    std::process::Command::new("rundll32")
-        .args(["url.dll,FileProtocolHandler", &uri])
-        .spawn()
-        .map_err(|e| format!("Could not start Roblox: {e}"))?;
+    if let Some(exe) = selected_exe() {
+        // A specific version was chosen: run its player directly instead of the protocol handler
+        // (which would always start the newest version).
+        let launchtime = format!("--launchtime={now}");
+        std::process::Command::new(&exe)
+            .current_dir(exe.parent().unwrap_or(std::path::Path::new(".")))
+            .args(if uses_app_flag(&exe) {
+                // Current clients: same arguments the roblox-player: handler passes.
+                vec![
+                    "--app".to_string(), "-t".into(), ticket.clone(),
+                    "-j".into(), launcher.clone(),
+                    "-b".into(), tracker.to_string(),
+                    launchtime, "--rloc".into(), "en_us".into(), "--gloc".into(), "en_us".into(),
+                ]
+            } else {
+                // Older clients.
+                vec![
+                    "--play".to_string(), "-t".into(), ticket.clone(),
+                    "-a".into(), "https://auth.roblox.com/v1/authentication-ticket/redeem".into(),
+                    "-j".into(), launcher.clone(),
+                    "-b".into(), tracker.to_string(),
+                    launchtime, "--rloc".into(), "en_us".into(), "--gloc".into(), "en_us".into(),
+                ]
+            })
+            .spawn()
+            .map_err(|e| format!("Could not start Roblox: {e}"))?;
+    } else {
+        std::process::Command::new("rundll32")
+            .args(["url.dll,FileProtocolHandler", &uri])
+            .spawn()
+            .map_err(|e| format!("Could not start Roblox: {e}"))?;
+    }
 
     // Wait for the new client process so we can supervise it. Some launchers start a
     // short-lived helper first, so confirm the process is still alive a few seconds later.
@@ -296,21 +347,100 @@ fn protocol_handler() -> Option<std::path::PathBuf> {
     None
 }
 
-/// Finds an installed Roblox (official, or via a bootstrapper such as Fishstrap/Bloxstrap).
-/// Returns the path of the player folder or the launcher program.
-pub fn roblox_install_dir() -> Option<std::path::PathBuf> {
-    let mut bases = Vec::new();
+/// User-chosen Roblox location; empty means auto-detect.
+pub static CUSTOM_PATH: Mutex<String> = Mutex::new(String::new());
+
+/// Accepts a version folder, a `Versions` folder (newest version wins) or the player exe itself.
+fn resolve_custom(raw: &str) -> Option<std::path::PathBuf> {
+    let raw = raw.trim().trim_matches('"');
+    if raw.is_empty() {
+        return None;
+    }
+    let p = std::path::PathBuf::from(raw);
+    if p.is_file() {
+        return p.parent().map(|d| d.to_path_buf());
+    }
+    if p.join("RobloxPlayerBeta.exe").is_file() {
+        return Some(p);
+    }
+    let mut found: Vec<_> = std::fs::read_dir(&p)
+        .ok()?
+        .flatten()
+        .filter(|e| e.path().join("RobloxPlayerBeta.exe").is_file())
+        .collect();
+    found.sort_by_key(|e| e.metadata().and_then(|m| m.modified()).ok());
+    found.pop().map(|e| e.path())
+}
+
+/// Folders that hold `version-*` directories (official Roblox and common bootstrappers).
+fn version_bases() -> Vec<(&'static str, std::path::PathBuf)> {
+    let mut bases = vec![("Roflux", crate::rdd::versions_dir())];
     if let Some(d) = dirs::data_local_dir() {
         for name in ["Roblox", "Fishstrap", "Bloxstrap"] {
-            bases.push(d.join(name).join("Versions"));
+            bases.push((name, d.join(name).join("Versions")));
         }
     }
     for var in ["ProgramFiles(x86)", "ProgramFiles"] {
         if let Some(p) = std::env::var_os(var) {
-            bases.push(std::path::PathBuf::from(p).join("Roblox").join("Versions"));
+            bases.push(("Roblox", std::path::PathBuf::from(p).join("Roblox").join("Versions")));
         }
     }
-    for base in bases {
+    bases
+}
+
+/// An installed Roblox player version.
+pub struct Version {
+    /// Full path of the version folder (used as the selection key).
+    pub key: String,
+    /// Human readable, e.g. "Fishstrap · version-1a2b3c".
+    pub label: String,
+    /// Downloaded by Roflux itself (can be deleted from the UI).
+    pub deletable: bool,
+}
+
+/// All installed player versions, newest first.
+pub fn installed_versions() -> Vec<Version> {
+    let mut all = Vec::new();
+    for (source, base) in version_bases() {
+        let Ok(rd) = std::fs::read_dir(&base) else { continue };
+        for e in rd.flatten() {
+            if !e.path().join("RobloxPlayerBeta.exe").is_file() {
+                continue;
+            }
+            let modified = e.metadata().and_then(|m| m.modified()).ok();
+            let folder = e.file_name().to_string_lossy().to_string();
+            let key = e.path().display().to_string();
+            all.push((modified, Version { label: format!("{source} · {folder}"), key, deletable: source == "Roflux" }));
+        }
+    }
+    all.sort_by(|a, b| b.0.cmp(&a.0));
+    all.into_iter().map(|(_, v)| v).collect()
+}
+
+/// Version folder picked in the UI; empty means "latest" (auto).
+pub static SELECTED_VERSION: Mutex<String> = Mutex::new(String::new());
+
+/// Player exe of the selected version, if one is selected and still installed.
+fn selected_exe() -> Option<std::path::PathBuf> {
+    let sel = SELECTED_VERSION.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    if sel.is_empty() {
+        return None;
+    }
+    let exe = std::path::PathBuf::from(sel).join("RobloxPlayerBeta.exe");
+    exe.is_file().then_some(exe)
+}
+
+/// Finds an installed Roblox (official, or via a bootstrapper such as Fishstrap/Bloxstrap).
+/// Returns the path of the player folder or the launcher program.
+pub fn roblox_install_dir() -> Option<std::path::PathBuf> {
+    if let Some(exe) = selected_exe() {
+        return exe.parent().map(|p| p.to_path_buf());
+    }
+    let custom = CUSTOM_PATH.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    if let Some(p) = resolve_custom(&custom) {
+        return Some(p);
+    }
+    for (_, base) in version_bases() {
         let Ok(rd) = std::fs::read_dir(&base) else { continue };
         let mut found: Vec<_> = rd
             .flatten()

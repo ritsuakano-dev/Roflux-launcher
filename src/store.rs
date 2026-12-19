@@ -54,6 +54,12 @@ pub struct Store {
     /// Cap FPS at 20, lowest graphics, low process priority and trimmed RAM.
     #[serde(default)]
     pub low_resource: bool,
+    /// Manual Roblox location (version folder, Versions folder or exe). Empty = auto-detect.
+    #[serde(default)]
+    pub roblox_path: String,
+    /// Chosen Roblox version folder (full path). Empty = latest.
+    #[serde(default)]
+    pub roblox_version: String,
     #[serde(skip)]
     pub sessions: HashMap<u64, Session>,
     pub accounts: Vec<Account>,

@@ -13,6 +13,13 @@ struct AccountItem {
     pos: int, // index among visible items, -1 when filtered out
 }
 
+struct VersionItem {
+    key: string,
+    label: string,
+    selected: bool,
+    deletable: bool,
+}
+
 global Theme {
     out property <color> bg: #0a0a11;
     out property <color> panel: #11111b;
@@ -338,6 +345,16 @@ component SettingsPage inherits Rectangle {
     in property <bool> roblox-installed;
     in property <string> roblox-path;
     in property <bool> installing;
+    in-out property <string> custom-roblox-path;
+    in property <[VersionItem]> versions;
+    in property <bool> dl-busy;
+    in property <float> dl-progress;
+    in property <string> dl-status;
+    in-out property <string> dl-hash;
+    callback download-version(string, string);
+    callback delete-version(string);
+    callback select-version(string);
+    callback refresh-roblox(string);
     callback changed();
     callback install-roblox();
     callback open-data-folder();
@@ -362,6 +379,102 @@ component SettingsPage inherits Rectangle {
                     label: root.installing ? "Installing…" : root.roblox-installed ? "Reinstall / repair" : "Install Roblox";
                     enabled: !root.installing;
                     clicked => { root.install-roblox(); }
+                }
+            }
+            Text { text: "Version"; color: Theme.text; font-size: 13px; font-weight: 700; height: 26px; vertical-alignment: bottom; }
+            for v in root.versions: Rectangle {
+                height: 40px;
+                border-radius: 12px;
+                background: v.selected ? #7c5cff26 : vta.has-hover ? #ffffff10 : #ffffff08;
+                border-width: 1px;
+                border-color: v.selected ? Theme.accent : Theme.stroke;
+                animate background { duration: 150ms; }
+                vta := TouchArea { mouse-cursor: pointer; clicked => { root.select-version(v.key); } }
+                HorizontalLayout {
+                    padding-left: 16px;
+                    padding-right: 10px;
+                    spacing: 12px;
+                    Rectangle {
+                        width: 16px;
+                        VerticalLayout {
+                            alignment: center;
+                            Rectangle {
+                                width: 16px;
+                                height: 16px;
+                                border-radius: 8px;
+                                border-width: 2px;
+                                border-color: v.selected ? Theme.accent : Theme.muted;
+                                Rectangle { width: 8px; height: 8px; border-radius: 4px; background: Theme.accent; visible: v.selected; }
+                            }
+                        }
+                    }
+                    Text { text: v.label; color: Theme.text; font-size: 13px; font-weight: 600; vertical-alignment: center; overflow: elide; horizontal-stretch: 1; }
+                    if v.deletable: Rectangle {
+                        width: 26px;
+                        background: dta.has-hover ? #ff5d7340 : transparent;
+                        border-radius: 13px;
+                        Text { text: "×"; color: dta.has-hover ? Theme.bad : Theme.muted; font-size: 13px; horizontal-alignment: center; vertical-alignment: center; }
+                        dta := TouchArea { mouse-cursor: pointer; clicked => { root.delete-version(v.key); } }
+                    }
+                }
+            }
+            HorizontalLayout {
+                spacing: 10px;
+                height: 40px;
+                Field {
+                    horizontal-stretch: 1;
+                    text <=> root.custom-roblox-path;
+                    placeholder: "Custom Roblox path (blank = auto-detect), e.g. …\\Roblox\\Versions\\version-xxxx";
+                    accepted => { root.refresh-roblox(root.custom-roblox-path); }
+                }
+                GradientButton {
+                    width: 110px;
+                    label: "Refresh";
+                    clicked => { root.refresh-roblox(root.custom-roblox-path); }
+                }
+            }
+
+            Text { text: "DOWNLOAD / DOWNGRADE"; color: Theme.muted; font-size: 11px; font-weight: 700; letter-spacing: 1.2px; height: 24px; vertical-alignment: bottom; }
+            SettingRow {
+                title: "Latest Roblox";
+                subtitle: "Download the newest player, extract and select it automatically.";
+                GradientButton { width: 150px; label: "Download"; enabled: !root.dl-busy; clicked => { root.download-version("latest", ""); } }
+            }
+            SettingRow {
+                title: "Previous Roblox (downgrade)";
+                subtitle: "Download the previous release, extract it and select it. Error 280 = version blocked.";
+                GradientButton { width: 150px; label: "Downgrade"; enabled: !root.dl-busy; clicked => { root.download-version("previous", ""); } }
+            }
+            HorizontalLayout {
+                spacing: 10px;
+                height: 40px;
+                Field {
+                    horizontal-stretch: 1;
+                    text <=> root.dl-hash;
+                    placeholder: "Specific version hash, e.g. version-0123456789abcdef";
+                    accepted => { if (!root.dl-busy) { root.download-version("custom", root.dl-hash); } }
+                }
+                GradientButton {
+                    width: 110px;
+                    label: "Download";
+                    enabled: !root.dl-busy && root.dl-hash != "";
+                    clicked => { root.download-version("custom", root.dl-hash); }
+                }
+            }
+            if root.dl-busy: VerticalLayout {
+                spacing: 6px;
+                Text { text: root.dl-status + "  ·  " + round(root.dl-progress * 100) + "%"; color: Theme.muted; font-size: 12px; }
+                Rectangle {
+                    height: 6px;
+                    border-radius: 3px;
+                    background: #ffffff14;
+                    Rectangle {
+                        width: parent.width * root.dl-progress;
+                        height: parent.height;
+                        border-radius: 3px;
+                        background: Theme.gradient;
+                        animate width { duration: 150ms; }
+                    }
                 }
             }
 
@@ -478,6 +591,16 @@ export component AppWindow inherits Window {
     in property <bool> roblox-installed: true;
     in property <string> roblox-path;
     in property <bool> installing;
+    in-out property <string> custom-roblox-path;
+    in property <[VersionItem]> versions;
+    in property <bool> dl-busy;
+    in property <float> dl-progress;
+    in property <string> dl-status;
+    in-out property <string> dl-hash;
+    callback download-version(string, string);
+    callback delete-version(string);
+    callback select-version(string);
+    callback refresh-roblox(string);
     callback settings-changed();
     callback install-roblox();
     callback open-data-folder();
@@ -687,6 +810,16 @@ export component AppWindow inherits Window {
             roblox-installed: root.roblox-installed;
             roblox-path: root.roblox-path;
             installing: root.installing;
+            custom-roblox-path <=> root.custom-roblox-path;
+            versions: root.versions;
+            dl-busy: root.dl-busy;
+            dl-progress: root.dl-progress;
+            dl-status: root.dl-status;
+            dl-hash <=> root.dl-hash;
+            download-version(k, h) => { root.download-version(k, h); }
+            delete-version(k) => { root.delete-version(k); }
+            select-version(k) => { root.select-version(k); }
+            refresh-roblox(p) => { root.refresh-roblox(p); }
             changed => { root.settings-changed(); }
             install-roblox => { root.install-roblox(); }
             open-data-folder => { root.open-data-folder(); }
